@@ -3397,6 +3397,7 @@ async function nestLockedRodInPlace(tubeType, rodId) {
         });
         await saveUiState();
         renderUI();
+        return true;
     } catch (error) {
         console.error('Locked rod nesting failed:', error);
         alert('Errore durante il nesting della verga bloccata.');
@@ -3406,67 +3407,152 @@ async function nestLockedRodInPlace(tubeType, rodId) {
 }
 
 // --- Event Handlers & Actions ---
-async function exportLockedRodZzx(tubeType, rodId, { ignoreCommonLines = false } = {}) {
+function restoreLockedRodExportLayout(tubeType, rodId) {
     const rod = getLockedRod(tubeType, rodId);
-    if (!rod || !(rod.segments || []).length) {
-        alert('Verga bloccata non trovata o vuota.');
-        return;
-    }
+    const snapshot = rod?.zzxExport?.layoutSnapshot;
+    if (!rod || !Array.isArray(snapshot)) return;
+    if (lockedRodExportInProgress.has(rodId) || rod.done) return;
 
-    const segments = (rod.segments || []).map(segment => {
-        const sourcePiece = findPieceById(segment.sourceId);
-        return {
-            instanceKey: segment.instanceKey,
-            filePath: segment.currentFilePath || segment.filePath || sourcePiece?.filePath || '',
-            fileName: segment.fileName || sourcePiece?.fileName || '',
-            mainFolder: segment.mainFolder || sourcePiece?.mainFolder || '',
-            length: segment.length ?? sourcePiece?.length ?? null,
-            segmentHandle: segment.segmentHandle ?? sourcePiece?.tubePart?.segment_handle ?? null,
-            nestPlacement: segment.nestPlacement || null,
-        };
-    });
-
-    if (segments.some(segment => !segment.nestPlacement)) {
+    const current = new Map(rod.segments.map(item => [item.instanceKey, item]));
+    if (
+        current.size !== snapshot.length
+        || snapshot.some(item =>
+            !current.has(item.instanceKey)
+            || (current.get(item.instanceKey).currentFilePath
+                || current.get(item.instanceKey).filePath || '') !== item.filePath
+        )
+    ) {
         alert(
-            'Questa verga contiene pezzi senza posa geometrica salvata. ' +
-            'Sbloccala, lascia che il nesting venga ricalcolato e ribloccala prima di esportare.'
+            'I pezzi o i loro file sono cambiati. Impossibile ripristinare ' +
+            'la disposizione precedente senza alterare la composizione della verga. ' +
+            'Clicca ZZX giallo per generarne una nuova.'
         );
         return;
     }
+    // Restore exactly the prior piece order and geometry, never insert/remove
+    // parts from another rod. Existing generated ZZX is not touched.
+    rod.segments = snapshot.map(item => ({
+        ...current.get(item.instanceKey),
+        nestPlacement: structuredClone(item.nestPlacement),
+    }));
+    saveUiState();
+    renderUI();
+}
 
+async function handleLockedZzxNativeDragStart(event) {
+    const button = event.target.closest('.zzx-export-ready[draggable="true"]');
+    if (!button) return;
+    // The browser's text/URI drag cannot hand a filesystem item to TubePro.
+    // Cancel it and let Windows Shell start its native file transfer instead.
+    event.preventDefault();
+    event.stopPropagation();
+    const rod = getLockedRod(button.dataset.tubeType, button.dataset.rodId);
+    if (!rod || lockedRodExportStatus(rod) !== 'ready') return;
     try {
+        const response = await window.pywebview.api.drag_locked_rod_export({
+            rodId: rod.rodId,
+            path: rod.zzxExport.path,
+        });
+        if (response?.status !== 'success') {
+            alert(
+                (response?.message || 'Impossibile trascinare il file ZZX.') +
+                '\nAlternativa: trascina il file dalla cartella di export in Esplora file.'
+            );
+        }
+    } catch (error) {
+        console.error('Native ZZX file drag failed:', error);
+        alert(
+            'Trascinamento file non disponibile in questa sessione. ' +
+            'Usa Esplora file per importare il ZZX.'
+        );
+    }
+}
+
+async function exportLockedRodZzx(tubeType, rodId, { ignoreCommonLines = false } = {}) {
+    let rod = getLockedRod(tubeType, rodId);
+    if (!rod || !(rod.segments || []).length || rod.done) {
+        alert('Verga bloccata non trovata, vuota o già completata.');
+        return;
+    }
+    if (lockedRodExportInProgress.has(rodId)) return;
+    if (lockedRodExportStatus(rod) === 'ready' && !ignoreCommonLines) {
+        // A ready (green) button is an OS file-drag source, not a way to
+        // generate many duplicates. Shift+click deliberately re-exports.
+        return;
+    }
+    lockedRodExportInProgress.add(rodId);
+    renderUI();
+    try {
+        if (rod.segments.some(segment => !segment.nestPlacement)) {
+            const success = await nestLockedRodInPlace(tubeType, rodId);
+            if (!success) return;
+            rod = getLockedRod(tubeType, rodId);
+        }
+
+        const signature = lockedRodExportSignature(rod);
+        const snapshot = lockedRodExportSnapshot(rod);
+        const segments = (rod.segments || []).map(segment => {
+            const sourcePiece = findPieceById(segment.sourceId);
+            return {
+                instanceKey: segment.instanceKey,
+                filePath: segment.currentFilePath || segment.filePath || sourcePiece?.filePath || '',
+                fileName: segment.fileName || sourcePiece?.fileName || '',
+                mainFolder: segment.mainFolder || sourcePiece?.mainFolder || '',
+                length: segment.length ?? sourcePiece?.length ?? null,
+                segmentHandle: segment.segmentHandle ?? sourcePiece?.tubePart?.segment_handle ?? null,
+                nestPlacement: structuredClone(segment.nestPlacement),
+            };
+        });
+
         const response = await window.pywebview.api.export_locked_rod_zzx({
-            tubeType,
-            rodId,
-            rodLength: 6000,
+            tubeType, rodId, rodLength: 6000,
             ignoreCommonLines: !!ignoreCommonLines,
+            // The backend verifies this path is a generated ZZX of this
+            // exact rod inside the configured export folder.
+            existingExportPath: rod.zzxExport?.archived ? null : rod.zzxExport?.path || null,
             segments,
         });
         if (!response || response.status !== 'success') {
             alert(response?.message || 'Esportazione ZZX non riuscita.');
             return;
         }
-
+        const currentRod = getLockedRod(tubeType, rodId);
+        if (!currentRod) {
+            alert('ZZX generato, ma la verga non è più presente. File: ' + response.path);
+            return;
+        }
+        currentRod.zzxExport = {
+            path: response.path,
+            signature,
+            layoutSnapshot: snapshot,
+            ignoreCommonLines: !!ignoreCommonLines || !!response.commonLineGapMode,
+            archived: false,
+        };
+        await saveUiState();
+        renderUI();
         if (Array.isArray(response.warnings) && response.warnings.length) {
             console.warn('ZZX export warnings:', response.warnings);
         }
-        console.log('ZZX annidato esportato:', response.path);
-        if (response.commonLineGapMode) {
-            const reason = response.commonLineFallback
-                ? 'I tagli comuni non coincidono entro la tolleranza: esportazione riposizionata automaticamente senza co-edge.'
-                : 'Modalità Shift+ZZX: esportazione senza co-edge.';
-            const gap = Number(response.gapUsedMm);
-            const gapLabel = Number.isFinite(gap) ? gap + ' mm' : 'margine configurato';
+        if (lockedRodExportStatus(currentRod) !== 'ready') {
             alert(
-                reason + '\n' +
-                'Margine tra i pezzi: ' + gapLabel + '\n' +
-                'Angoli // e \\\\ conservati. Verifica la nuova disposizione in TubePro/TubesT.\n' +
-                'File: ' + (response.path || '')
+                'Il ZZX è stato esportato ma la verga è cambiata nel frattempo. ' +
+                'Il pulsante resta giallo finché non viene rigenerato.'
+            );
+        } else if (response.commonLineGapMode) {
+            const reason = response.commonLineFallback
+                ? 'I tagli comuni non coincidono: esportazione riposizionata senza co-edge.'
+                : 'Modalità Shift+ZZX: esportazione senza co-edge.';
+            alert(
+                reason + '\nMargine: ' + response.gapUsedMm +
+                ' mm\nVerifica la disposizione in TubePro/TubesT.\nFile: ' + response.path
             );
         }
     } catch (error) {
         console.error('Locked rod ZZX export failed:', error);
         alert('Errore durante l’esportazione ZZX della verga.');
+    } finally {
+        lockedRodExportInProgress.delete(rodId);
+        renderUI();
     }
 }
 
@@ -3539,6 +3625,22 @@ async function handleContainerClick(event) {
                     { ignoreCommonLines: !!event.shiftKey }
                 );
                 break;
+            case 'restore-locked-rod-export-layout':
+                restoreLockedRodExportLayout(
+                    actionTarget.dataset.tubeType, actionTarget.dataset.rodId,
+                );
+                break;
+            case 'retry-locked-rod-archive': {
+                const completeRod = getLockedRod(
+                    actionTarget.dataset.tubeType, actionTarget.dataset.rodId
+                );
+                if (completeRod) {
+                    await finalizeLockedRodIfDone(completeRod);
+                    await saveUiState();
+                    renderUI();
+                }
+                break;
+            }
             case 'mark-locked-rod-fatto':
                 await markLockedRodFatto(actionTarget.dataset.tubeType, actionTarget.dataset.rodId);
                 break;
