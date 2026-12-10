@@ -90,6 +90,11 @@ class GeneratedFileLifecycleTests(TestCase):
             str(done),
             "Retry after a restart should not create another copy",
         )
+        self.assertEqual(
+            archive_generated_zzx(self.path, self.root, self.rod_id),
+            str(done),
+            "Recover if the file moved but state.json still has the old path",
+        )
 
     def test_collision_in_fatto_does_not_overwrite_prior_file(self):
         fatto = self.root / "Fatto"
