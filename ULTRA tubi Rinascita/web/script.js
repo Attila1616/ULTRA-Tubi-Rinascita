@@ -53,6 +53,58 @@ let dbCollapsedRipiani = {};
 let dbCollapsedLocations = {};
 let dbCurrentOperation = null;
 let lockedRods = {};
+let lockedRodExportSettingsSignature = '';
+const lockedRodExportInProgress = new Set();
+
+function exportSettingsSignature(config) {
+    // All settings that change ZZX contents. Display-only settings are omitted.
+    const keys = [
+        'nested_zzx_output_dir', 'nesting_gap_mm',
+        'nesting_rod_tolerance_mm', 'nested_text_marking_enabled',
+        'nested_text_marking_height_mm', 'nested_text_marking_min_height_mm',
+        'nested_round_text_head_motion_enabled',
+        'nested_round_tip_marking_enabled', 'nested_round_tip_marking_mode',
+        'nested_round_tip_marking_length_mm'
+    ];
+    return JSON.stringify(keys.map(key => config?.[key] ?? null));
+}
+
+function lockedRodExportSignature(rod) {
+    if (!rod) return '';
+    return JSON.stringify({
+        settings: lockedRodExportSettingsSignature,
+        pieces: (rod.segments || []).map(segment => {
+            const pose = segment.nestPlacement || {};
+            return [
+                segment.instanceKey,
+                segment.currentFilePath || segment.filePath || '',
+                segment.length,
+                segment.segmentHandle ?? null,
+                pose.z_start ?? null, pose.z_end ?? null,
+                pose.axial_rotation_degrees ?? null,
+                !!pose.reversed_end_for_end,
+                !!pose.common_line_before, !!pose.common_line_after,
+                pose.gap_before_mm ?? null, pose.overlap_before_mm ?? null,
+            ];
+        })
+    });
+}
+
+function lockedRodExportStatus(rod) {
+    const exported = rod?.zzxExport;
+    if (!exported?.path) return 'none';
+    if (exported.archived) return 'archived';
+    return exported.signature === lockedRodExportSignature(rod) ? 'ready' : 'stale';
+}
+
+function lockedRodExportSnapshot(rod) {
+    return (rod?.segments || []).map(segment => ({
+        instanceKey: segment.instanceKey,
+        nestPlacement: structuredClone(segment.nestPlacement),
+        filePath: segment.currentFilePath || segment.filePath || '',
+    }));
+}
+
 let availableSegmentMap = new Map();
 let currentPieceMap = new Map();
 let currentPieceByLogicalKey = new Map();
@@ -325,6 +377,8 @@ if (searchModal) searchModal.addEventListener('mousedown', (e) => { if (e.target
         renderUI();
     });
     mainContainer.addEventListener('dblclick', handleContainerDblClick);
+    // Capture file drag before ordinary in-app rod-piece dragging.
+    mainContainer.addEventListener('dragstart', handleLockedZzxNativeDragStart, true);
     mainContainer.addEventListener('dragstart', handleSegmentDragStart);
     mainContainer.addEventListener('dragend', handleSegmentDragEnd);
     mainContainer.addEventListener('dragover', handleRodDragOver);
@@ -642,6 +696,7 @@ async function saveSettings() {
             return;
         }
         closeSettingsModal();
+        lockedRodExportSettingsSignature = exportSettingsSignature(response.config || payload);
         applyLockColors(response.config?.lock_unlocked_color, response.config?.lock_locked_color);
         nestingRodToleranceMm = Number(response.config?.nesting_rod_tolerance_mm ?? 1);
         nestingSettingsKey = `gap:${Number(response.config?.nesting_gap_mm ?? payload.nesting_gap_mm ?? 2)}|tolerance:${nestingRodToleranceMm}|algorithm:current|full-rod-v3`;
@@ -789,6 +844,7 @@ async function initialize() {
 
         const configResponse = await window.pywebview.api.get_config_settings();
         if (configResponse?.status === 'success') {
+            lockedRodExportSettingsSignature = exportSettingsSignature(configResponse.config || {});
             applyLockColors(configResponse.config?.lock_unlocked_color, configResponse.config?.lock_locked_color);
             nestingRodToleranceMm = Number(configResponse.config?.nesting_rod_tolerance_mm ?? 1);
             nestingSettingsKey = `gap:${Number(configResponse.config?.nesting_gap_mm ?? 2)}|tolerance:${nestingRodToleranceMm}|algorithm:current|full-rod-v3`;
@@ -3117,10 +3173,27 @@ function renderSingleRodHTML({ tubeType, rodId, label, kind, segments, isLocked,
     html += `</div><div class="rod-actions">`;
     if (kind === 'locked') {
         const canExport = segments.length > 0 && segments.every(segment => !!segment.nestPlacement);
-        if (canExport) {
-            html += `<button class="action-button" data-action="export-locked-rod-zzx" data-rod-id="${escapeAttr(rodId)}" data-tube-type="${escapeAttr(tubeType)}" title="ZZX: esportazione normale. Shift+clic: ignora co-edge e usa il margine configurato, conservando le inclinazioni.">ZZX</button>`;
+        const savedRod = getLockedRod(tubeType, rodId);
+        const exportState = lockedRodExportStatus(savedRod);
+        const previousExport = !!savedRod?.zzxExport?.path;
+        if (canExport || previousExport) {
+            const ready = exportState === 'ready';
+            const outdated = exportState === 'stale';
+            const busy = lockedRodExportInProgress.has(rodId);
+            const title = ready
+                ? 'ZZX creato: trascinalo su TubePro/TubesT. Shift+clic rigenera senza co-edge.'
+                : outdated
+                    ? 'ZZX non aggiornato: clicca per rigenerare e SOVRASCRIVERE il precedente. Shift+clic senza co-edge.'
+                    : 'Crea ZZX annidato. Shift+clic: ignora co-edge.';
+            html += `<button class="action-button zzx-export-button zzx-export-${exportState}" data-action="export-locked-rod-zzx" data-rod-id="${escapeAttr(rodId)}" data-tube-type="${escapeAttr(tubeType)}" draggable="${ready && !isDone && !busy ? 'true' : 'false'}" title="${escapeAttr(title)}"${busy || isDone ? ' disabled' : ''}>ZZX</button>`;
+            if (outdated) {
+                html += `<button class="action-button icon-button locked-rod-export-reset" data-action="restore-locked-rod-export-layout" data-rod-id="${escapeAttr(rodId)}" data-tube-type="${escapeAttr(tubeType)}" title="Ripristina disposizione esportata, se i pezzi sono gli stessi">&#8634;</button>`;
+            }
         } else {
             html += `<button class="action-button icon-button locked-rod-renest-button" data-action="nest-locked-rod" data-rod-id="${escapeAttr(rodId)}" data-tube-type="${escapeAttr(tubeType)}" title="Ricalcola rotazioni e tagli comuni rispettando l'ordine manuale"${segments.length === 0 ? ' disabled' : ''}>&#8635;</button>`;
+        }
+        if (isDone && savedRod?.zzxExport?.path && !savedRod.zzxExport.archived) {
+            html += `<button class="action-button" data-action="retry-locked-rod-archive" data-rod-id="${escapeAttr(rodId)}" data-tube-type="${escapeAttr(tubeType)}" title="Sposta ZZX generato in Fatto">Archivia ZZX</button>`;
         }
         html += `<button class="action-button icon-button rod-lock-button rod-lock-locked" data-action="unlock-locked-rod" data-rod-id="${escapeAttr(rodId)}" data-tube-type="${escapeAttr(tubeType)}" title="Sblocca verga">&#128274;</button>`;
         html += `<button class="action-button fatto-button ctrl-required" data-action="mark-locked-rod-fatto" data-rod-id="${escapeAttr(rodId)}" data-tube-type="${escapeAttr(tubeType)}"${isDone ? ' disabled' : ''}>Fatto</button>`;
@@ -3814,6 +3887,8 @@ function sanitizeLockedRods(raw) {
                 historyLogged: !!rod.historyLogged,
                 inventoryDecrementDone: !!rod.inventoryDecrementDone,
                 inventoryDecision: rod.inventoryDecision || null,
+                zzxExport: rod.zzxExport && typeof rod.zzxExport === 'object'
+                    ? { ...rod.zzxExport } : null,
                 segments: rod.segments.map(segment => ({ ...segment }))
             }));
     });
