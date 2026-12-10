@@ -50,6 +50,18 @@ def archive_generated_zzx(path, output_dir, rod_id):
     source = checked_export_path(path, output_dir, rod_id, allow_fatto=True)
     done_dir = (Path(output_dir).resolve() / "Fatto")
     if not source.is_file():
+        # A previous archive may have succeeded immediately before TubeNest
+        # closed, before the updated path reached state.json. Recover that
+        # precise generated filename rather than losing the association.
+        recovered = done_dir / source.name
+        if (
+            source.parent == Path(output_dir).resolve()
+            and recovered.is_file()
+            and checked_export_path(
+                recovered, output_dir, rod_id, allow_fatto=True
+            )
+        ):
+            return str(recovered)
         raise FileNotFoundError(f"ZZX annidato non trovato: {source}")
     if os.path.normcase(str(source.parent)) == os.path.normcase(str(done_dir.resolve())):
         return str(source)
