@@ -1568,3 +1568,33 @@ body.modal-scroll-locked {
     .fast-tube-destination { grid-template-columns: auto minmax(0, 1fr); }
     .fast-tube-content { width: calc(100vw - 18px); }
 }
+
+/* State of the actual exported ZZX for one locked rod. Green files can be
+   dragged directly into another Windows application; yellow means the rod
+   no longer matches the saved file and needs regeneration. */
+.rod-actions .zzx-export-button.zzx-export-ready:not(:disabled) {
+    background-color: #198754;
+    border-color: #12673f;
+    color: #fff;
+    cursor: grab;
+    box-shadow: 0 0 0 1px rgba(25, 135, 84, .18);
+}
+.rod-actions .zzx-export-button.zzx-export-ready:hover:not(:disabled) {
+    background-color: #167347;
+}
+.rod-actions .zzx-export-button.zzx-export-ready:active:not(:disabled) {
+    cursor: grabbing;
+}
+.rod-actions .zzx-export-button.zzx-export-stale:not(:disabled) {
+    background-color: #f0c84b;
+    border-color: #c99a20;
+    color: #332700;
+}
+.rod-actions .zzx-export-button.zzx-export-stale:hover:not(:disabled) {
+    background-color: #dfb430;
+}
+.rod-actions .locked-rod-export-reset {
+    color: #805c0a;
+    border-color: #d3b564;
+    background-color: #fff4d3;
+}
