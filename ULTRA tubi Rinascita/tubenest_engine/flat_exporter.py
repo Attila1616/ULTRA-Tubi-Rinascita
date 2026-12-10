@@ -14,6 +14,8 @@ from datetime import datetime, timezone
 import math
 from pathlib import Path
 import re
+import os
+import tempfile
 import struct
 import xml.etree.ElementTree as ET
 
@@ -2570,24 +2572,54 @@ def export_flat_nested_rod_to_directory(
     round_tip_marking_enabled=False,
     round_tip_marking_mode=None,
     round_tip_marking_length_mm=20.0,
+    replace_existing_path=None,
 ):
     if not str(output_dir or "").strip():
         raise ValueError("Nested ZZX output directory is not configured")
+    from nested_zzx_files import checked_export_path
+
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     suggested = f"Nested_{tube_type}_{rod_id}_{timestamp}.zzx"
-    output_path = _unique_output_path(output_dir, suggested)
-    return export_flat_nested_rod(
-        placements,
-        output_path,
-        rod_length=rod_length,
-        gap_mm=gap_mm,
-        title=output_path.stem,
-        text_marking_enabled=text_marking_enabled,
-        text_marking_height_mm=text_marking_height_mm,
-        text_marking_min_height_mm=text_marking_min_height_mm,
-        text_marking_font_path=text_marking_font_path,
-        round_text_head_motion_enabled=round_text_head_motion_enabled,
-        round_tip_marking_enabled=round_tip_marking_enabled,
-        round_tip_marking_mode=round_tip_marking_mode,
-        round_tip_marking_length_mm=round_tip_marking_length_mm,
+    output_path = _unique_output_path(output_dir, suggested) if not replace_existing_path else (
+        checked_export_path(replace_existing_path, output_dir, rod_id)
     )
+    if replace_existing_path and not output_path.is_file():
+        raise FileNotFoundError(
+            f"Il precedente ZZX non esiste: {output_path}. "
+            "Ripristina l'associazione o genera un nuovo export."
+        )
+
+    # On a refresh generate fully into a separate file first. If geometry,
+    # checksum, release or marking validation fails, the old ZZX is intact.
+    temp_path = None
+    work_path = output_path
+    if replace_existing_path:
+        fd, scratch = tempfile.mkstemp(
+            prefix=".zzx-refresh-", suffix=".zzx", dir=output_path.parent
+        )
+        os.close(fd)
+        temp_path = Path(scratch)
+        work_path = temp_path
+    try:
+        result = export_flat_nested_rod(
+            placements,
+            work_path,
+            rod_length=rod_length,
+            gap_mm=gap_mm,
+            title=output_path.stem,
+            text_marking_enabled=text_marking_enabled,
+            text_marking_height_mm=text_marking_height_mm,
+            text_marking_min_height_mm=text_marking_min_height_mm,
+            text_marking_font_path=text_marking_font_path,
+            round_text_head_motion_enabled=round_text_head_motion_enabled,
+            round_tip_marking_enabled=round_tip_marking_enabled,
+            round_tip_marking_mode=round_tip_marking_mode,
+            round_tip_marking_length_mm=round_tip_marking_length_mm,
+        )
+        if temp_path is not None:
+            os.replace(temp_path, output_path)
+            result["path"] = str(output_path)
+        return result
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
