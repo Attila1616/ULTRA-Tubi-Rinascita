@@ -2656,6 +2656,7 @@ def export_locked_rod_zzx(payload):
                 round_tip_marking_enabled=round_tip_marking_enabled,
                 round_tip_marking_mode=round_tip_marking_mode,
                 round_tip_marking_length_mm=round_tip_marking_length_mm,
+                replace_existing_path=(payload or {}).get("existingExportPath"),
             )
 
         try:
@@ -2703,6 +2704,41 @@ def export_locked_rod_zzx(payload):
         }
     except Exception as exc:
         traceback.print_exc()
+        return {"status": "error", "message": str(exc)}
+
+
+def archive_locked_rod_export(payload):
+    """Move a finished rod's existing ZZX into the output/Fatto folder."""
+    try:
+        from nested_zzx_files import archive_generated_zzx
+        config = load_config(silent=True) or {}
+        archived = archive_generated_zzx(
+            (payload or {}).get("path"),
+            config.get("nested_zzx_output_dir"),
+            (payload or {}).get("rodId"),
+        )
+        return {"status": "success", "path": archived}
+    except Exception as exc:
+        print("[TubeNest ARCHIVE] " + str(exc), flush=True)
+        return {"status": "error", "message": str(exc)}
+
+
+def drag_locked_rod_export(payload):
+    """Start an actual Windows Shell file drag while the mouse is held.
+
+    Invoked by a canceled webview dragstart, not an ordinary button click.
+    Shell passes an IDataObject to the target (TubePro/TubesT).
+    """
+    try:
+        from nested_zzx_files import drag_generated_zzx
+        config = load_config(silent=True) or {}
+        return drag_generated_zzx(
+            (payload or {}).get("path"),
+            config.get("nested_zzx_output_dir"),
+            (payload or {}).get("rodId"),
+        )
+    except Exception as exc:
+        print("[TubeNest FILE DRAG] " + str(exc), flush=True)
         return {"status": "error", "message": str(exc)}
 
 
