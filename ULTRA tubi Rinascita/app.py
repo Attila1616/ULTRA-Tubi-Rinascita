@@ -677,6 +677,18 @@ class Api:
                 "message": "Errore durante l'esportazione ZZX della verga.",
             }
 
+    def archive_locked_rod_export(self, payload):
+        try:
+            return logic.archive_locked_rod_export(payload or {})
+        except Exception as exc:
+            return {"status": "error", "message": str(exc)}
+
+    def drag_locked_rod_export(self, payload):
+        try:
+            return logic.drag_locked_rod_export(payload or {})
+        except Exception as exc:
+            return {"status": "error", "message": str(exc)}
+
     def _shared_startup_index(self):
         root = os.path.normcase(
             os.path.abspath(str(self.da_fare_path or ""))
