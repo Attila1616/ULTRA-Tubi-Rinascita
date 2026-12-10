@@ -57,7 +57,10 @@ class GeneratedFileLifecycleTests(TestCase):
                 rod_id=self.rod_id,
                 replace_existing_path=str(self.path),
             )
-        self.assertEqual(result["path"], str(self.path))
+        self.assertTrue(
+            Path(result["path"]).samefile(self.path),
+            "Windows may canonicalize the parent directory to its 8.3 alias",
+        )
         self.assertEqual(self.path.read_bytes(), b"new validated ZZX data")
         self.assertEqual(list(self.root.glob(".zzx-refresh-*")), [])
 
@@ -125,7 +128,8 @@ class GeneratedFileLifecycleTests(TestCase):
         ):
             self.assertIn(marker, js)
         self.assertIn("zzx-export-ready", js)
-        self.assertIn("zzx-export-stale", js)
+        self.assertIn("zzx-export-${exportState}", js)
+        self.assertIn("exportState === 'stale'", js)
 
 
 if __name__ == "__main__":
