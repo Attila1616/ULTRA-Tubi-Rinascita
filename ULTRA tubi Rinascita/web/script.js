@@ -4540,6 +4540,31 @@ function applyLockedCompletionResponse(segments, response) {
 async function finalizeLockedRodIfDone(rod) {
     rod.done = (rod.segments || []).length > 0 && rod.segments.every(segment => segment.done);
     if (!rod.done) return;
+    if (rod.zzxExport?.path && !rod.zzxExport.archived) {
+        try {
+            const response = await window.pywebview.api.archive_locked_rod_export({
+                rodId: rod.rodId, path: rod.zzxExport.path,
+            });
+            if (response?.status !== 'success') {
+                alert(
+                    'Verga completata, ma lo ZZX non è stato spostato in Fatto:\n' +
+                    (response?.message || 'Errore sconosciuto.') +
+                    '\nUsa il pulsante Archivia ZZX per riprovare.'
+                );
+                return;
+            }
+            rod.zzxExport.path = response.path;
+            rod.zzxExport.archived = true;
+            await saveUiState();
+        } catch (error) {
+            console.error('Unable to archive completed nested ZZX:', error);
+            alert(
+                'Verga completata, ma impossibile spostare il ZZX in Fatto. ' +
+                'Usa Archivia ZZX per riprovare.'
+            );
+            return;
+        }
+    }
     if (!rod.historyLogged) {
         const response = await window.pywebview.api.log_locked_rod_completion(rod);
         if (response && response.status === 'success') {
@@ -4583,6 +4608,12 @@ async function confirmInventoryUse() {
     const rod = getLockedRod(pendingInventoryRod.tubeType, pendingInventoryRod.rodId);
     if (!rod) {
         closeInventoryUseModal();
+        return;
+    }
+    if (rod.zzxExport?.path && !rod.zzxExport.archived) {
+        // Never retire the UI rod if the generated cut file has not been
+        // archived successfully. Otherwise the file association is lost.
+        alert('Archivia prima il file ZZX generato nella cartella Fatto.');
         return;
     }
     const selected = inventoryUsePosition.options[inventoryUsePosition.selectedIndex];
