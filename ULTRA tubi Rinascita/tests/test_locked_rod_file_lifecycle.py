@@ -16,6 +16,8 @@ from nested_zzx_files import (
     drag_generated_zzx,
 )
 from tubenest_engine import flat_exporter
+from tubenest_engine.archive import Archive
+import zipfile
 
 
 class GeneratedFileLifecycleTests(TestCase):
@@ -68,6 +70,49 @@ class GeneratedFileLifecycleTests(TestCase):
             "Windows may canonicalize the parent directory to its 8.3 alias",
         )
         self.assertEqual(self.path.read_bytes(), b"new validated ZZX data")
+        self.assertEqual(list(self.root.glob(".zzx-refresh-*")), [])
+
+    def test_reexport_uses_uncreated_path_with_real_exclusive_zip_writer(self):
+        # Regression for work-PC error: Archive.write rejects paths created
+        # in advance by tempfile.mkstemp ("Refusing to overwrite ...").
+        def generate(_segments, destination, **_kwargs):
+            destination = Path(destination)
+            self.assertFalse(
+                destination.exists(),
+                "The exclusive ZZX archive writer must receive a nonexistent path",
+            )
+            Archive({"sentinel.txt": b"real refreshed ZZX archive"}).write(
+                destination
+            )
+            return {"path": str(destination), "pieceCount": 1}
+
+        with patch.object(flat_exporter, "export_flat_nested_rod", side_effect=generate):
+            result = flat_exporter.export_flat_nested_rod_to_directory(
+                [], self.root, rod_id=self.rod_id,
+                replace_existing_path=self.path,
+            )
+
+        self.assertTrue(Path(result["path"]).samefile(self.path))
+        with zipfile.ZipFile(self.path) as archive:
+            self.assertEqual(
+                archive.read("sentinel.txt"), b"real refreshed ZZX archive"
+            )
+        self.assertEqual(list(self.root.glob(".zzx-refresh-*")), [])
+
+    def test_success_without_written_file_keeps_existing_export(self):
+        def generate(_segments, destination, **_kwargs):
+            self.assertFalse(Path(destination).exists())
+            return {"path": str(destination), "pieceCount": 1}
+
+        with patch.object(flat_exporter, "export_flat_nested_rod", side_effect=generate):
+            with self.assertRaisesRegex(RuntimeError, "non è stato scritto"):
+                flat_exporter.export_flat_nested_rod_to_directory(
+                    [], self.root, rod_id=self.rod_id,
+                    replace_existing_path=self.path,
+                )
+        self.assertEqual(
+            self.path.read_bytes(), b"old valid ZZX file bytes"
+        )
         self.assertEqual(list(self.root.glob(".zzx-refresh-*")), [])
 
     def test_failed_regeneration_preserves_old_valid_file(self):
