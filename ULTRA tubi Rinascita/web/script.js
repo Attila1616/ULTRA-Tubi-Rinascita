@@ -3453,6 +3453,11 @@ async function handleLockedZzxNativeDragStart(event) {
             rodId: rod.rodId,
             path: rod.zzxExport.path,
         });
+        if (response?.status === 'cancelled') {
+            // Esc or releasing the mouse outside a compatible target is
+            // an ordinary cancelled drag, not a file/export failure.
+            return;
+        }
         if (response?.status !== 'success') {
             alert(
                 (response?.message || 'Impossibile trascinare il file ZZX.') +
