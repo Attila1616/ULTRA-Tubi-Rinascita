@@ -186,6 +186,8 @@ class GeneratedFileLifecycleTests(TestCase):
         invoke_calls = []
         class FakeNativeForm:
             InvokeRequired = True
+            def DoDragDrop(self, *_args):
+                return 1
             def Invoke(self, callback):
                 invoke_calls.append("UI")
                 callback()
