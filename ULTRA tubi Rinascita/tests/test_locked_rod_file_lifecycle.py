@@ -205,6 +205,44 @@ class GeneratedFileLifecycleTests(TestCase):
         self.assertEqual(result, expected)
         actual.assert_called_once_with(payload, native_control=api._native_drag_window.native)
 
+    def test_pywebview_registry_finds_native_control_when_window_native_none(self):
+        # The photo from the work PC shows nativePresent=False. Older pywebview
+        # versions have no Window.native, but do register BrowserForm by uid.
+        import app
+        fake_form = SimpleNamespace(DoDragDrop=lambda *_: None, InvokeRequired=True)
+        pywebview_window = SimpleNamespace(uid="master", native=None)
+        browser_class = SimpleNamespace(instances={"master": fake_form})
+
+        api = app.Api.__new__(app.Api)
+        api._native_drag_window = pywebview_window
+        with patch.dict(sys.modules, {
+            "webview.platforms.winforms": SimpleNamespace(BrowserView=browser_class),
+        }):
+            native = api._resolve_native_zzx_drag_control()
+        self.assertIs(native, fake_form)
+
+    def test_native_missing_does_not_invoke_hanging_shell_fallback(self):
+        import app
+        api = app.Api.__new__(app.Api)
+        api._native_drag_window = SimpleNamespace(uid="master", native=None)
+        with (
+            patch.object(api, "_resolve_native_zzx_drag_control", return_value=None),
+            patch.object(app.logic, "drag_locked_rod_export") as old_fallback,
+        ):
+            result = api.drag_locked_rod_export({
+                "rodId": self.rod_id, "path": str(self.path)
+            })
+        self.assertEqual(result["status"], "error")
+        self.assertIn("WinForms", result["message"])
+        old_fallback.assert_not_called()
+
+    def test_native_present_prefers_window_native(self):
+        import app
+        fake_form = SimpleNamespace(DoDragDrop=lambda *_: None, InvokeRequired=False)
+        api = app.Api.__new__(app.Api)
+        api._native_drag_window = SimpleNamespace(uid="master", native=fake_form)
+        self.assertIs(api._resolve_native_zzx_drag_control(), fake_form)
+
     def test_webview_binding_has_export_persistence_and_native_drop(self):
         app_root = Path(__file__).resolve().parents[1]
         js = (app_root / "web" / "script.js").read_text(encoding="utf-8")
