@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import os
 import tempfile
+from contextlib import nullcontext
 import struct
 import xml.etree.ElementTree as ET
 
@@ -2589,18 +2590,25 @@ def export_flat_nested_rod_to_directory(
             "Ripristina l'associazione o genera un nuovo export."
         )
 
-    # On a refresh generate fully into a separate file first. If geometry,
-    # checksum, release or marking validation fails, the old ZZX is intact.
-    temp_path = None
-    work_path = output_path
-    if replace_existing_path:
-        fd, scratch = tempfile.mkstemp(
-            prefix=".zzx-refresh-", suffix=".zzx", dir=output_path.parent
+    # Archive.write uses ZIP exclusive-create mode: it MUST receive a path
+    # that does not exist. mkstemp() created the file in advance and made
+    # every refresh fail with "Refusing to overwrite .zzx-refresh-...zzx".
+    #
+    # Reserve a *directory* next to the target instead, then export into an
+    # uncreated filename inside it. The original ZZX is left untouched until
+    # the complete, validated archive is safely written, at which point we
+    # atomically replace it on the same filesystem (also works on UNC shares).
+    scratch = (
+        tempfile.TemporaryDirectory(
+            prefix=".zzx-refresh-", dir=output_path.parent
         )
-        os.close(fd)
-        temp_path = Path(scratch)
-        work_path = temp_path
-    try:
+        if replace_existing_path else nullcontext(None)
+    )
+    with scratch as scratch_dir:
+        work_path = (
+            Path(scratch_dir) / "replacement.zzx"
+            if scratch_dir is not None else output_path
+        )
         result = export_flat_nested_rod(
             placements,
             work_path,
@@ -2616,10 +2624,12 @@ def export_flat_nested_rod_to_directory(
             round_tip_marking_mode=round_tip_marking_mode,
             round_tip_marking_length_mm=round_tip_marking_length_mm,
         )
-        if temp_path is not None:
-            os.replace(temp_path, output_path)
+        if scratch_dir is not None:
+            if not work_path.is_file() or work_path.stat().st_size == 0:
+                raise RuntimeError(
+                    "Il nuovo ZZX non è stato scritto correttamente. "
+                    "Il file precedente è stato conservato."
+                )
+            os.replace(work_path, output_path)
             result["path"] = str(output_path)
         return result
-    finally:
-        if temp_path is not None:
-            temp_path.unlink(missing_ok=True)
