@@ -4,6 +4,8 @@ import os
 import threading
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import sys
 from unittest import TestCase
 from unittest.mock import patch
 import nested_zzx_files as native
@@ -178,6 +180,31 @@ class GeneratedFileLifecycleTests(TestCase):
         self.assertNotEqual(threads[0], threads[1])
         self.assertEqual(threads[1], "tubenest-zzx-shell-sta")
 
+    def test_webview_drag_is_marshaled_to_native_winforms_thread(self):
+        import app
+
+        invoke_calls = []
+        class FakeNativeForm:
+            InvokeRequired = True
+            def Invoke(self, callback):
+                invoke_calls.append("UI")
+                callback()
+
+        api = app.Api.__new__(app.Api)
+        api._native_drag_window = SimpleNamespace(native=FakeNativeForm())
+        expected = {"status": "success", "dropped": True}
+        payload = {"rodId": self.rod_id, "path": str(self.path)}
+        with (
+            patch.dict(sys.modules, {
+                "System": SimpleNamespace(Action=lambda callback: callback),
+            }),
+            patch.object(app.logic, "drag_locked_rod_export", return_value=expected) as actual,
+        ):
+            result = api.drag_locked_rod_export(payload)
+        self.assertEqual(invoke_calls, ["UI"])
+        self.assertEqual(result, expected)
+        actual.assert_called_once_with(payload)
+
     def test_webview_binding_has_export_persistence_and_native_drop(self):
         app_root = Path(__file__).resolve().parents[1]
         js = (app_root / "web" / "script.js").read_text(encoding="utf-8")
@@ -199,6 +226,9 @@ class GeneratedFileLifecycleTests(TestCase):
         self.assertIn("exportState === 'stale'", js)
         self.assertIn('draggable="false"', js)
         self.assertNotIn("handleLockedZzxNativeDragStart", js)
+        api_source = (app_root / "app.py").read_text(encoding="utf-8")
+        self.assertIn("native_window.Invoke(Action(run_drag))", api_source)
+        self.assertIn("api._native_drag_window = window", api_source)
 
 
 if __name__ == "__main__":
