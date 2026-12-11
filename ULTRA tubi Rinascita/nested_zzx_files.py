@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes
 import os
 import re
+import threading
 from pathlib import Path
 
 
@@ -80,13 +81,45 @@ def archive_generated_zzx(path, output_dir, rod_id):
 
 # Dragging an exported file must use *native* Shell/OLE data (CF_HDROP etc).
 # HTML5 drag text / URI data is not recognized as a Windows file by TubePro.
+class _OleApartmentModeError(OSError):
+    """The pywebview callback thread is already in COM MTA mode."""
+
+
 def drag_generated_zzx(path, output_dir, rod_id):
+    """Start an Explorer-compatible ZZX file drag.
+
+    The webview API may run on an MTA COM thread. Normally drag executes
+    directly on the callback thread; if that thread cannot enter OLE STA,
+    retry the whole Shell operation on a fresh STA thread. Never transfer
+    COM pointers between threads.
+    """
     file_path = checked_export_path(path, output_dir, rod_id)
     if not file_path.is_file():
         raise FileNotFoundError(f"File ZZX non trovato: {file_path}")
     if os.name != "nt":
         raise OSError("Il trascinamento file nativo è disponibile solo su Windows.")
+    try:
+        return _drag_generated_zzx_on_current_thread(file_path)
+    except _OleApartmentModeError:
+        outcome = {}
 
+        def sta_worker():
+            try:
+                outcome["result"] = _drag_generated_zzx_on_current_thread(file_path)
+            except Exception as exc:
+                outcome["error"] = exc
+
+        worker = threading.Thread(
+            target=sta_worker, name="tubenest-zzx-ole-sta", daemon=True,
+        )
+        worker.start()
+        worker.join()
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome["result"]
+
+
+def _drag_generated_zzx_on_current_thread(file_path):
     # Use Shell's own IDataObject and default IDropSource: other applications
     # receive the same file transfer formats as from Windows Explorer.
     # OLE file drag requires OleInitialize on the *calling thread*.
@@ -134,9 +167,9 @@ def drag_generated_zzx(path, output_dir, rod_id):
     if init_status < 0:
         code = init_status & 0xFFFFFFFF
         if code == 0x80010106:
-            raise OSError(
-                "Impossibile inizializzare il drag OLE: il thread usa COM MTA "
-                "(RPC_E_CHANGED_MODE). È necessario eseguire il drag su un thread STA."
+            raise _OleApartmentModeError(
+                "Trascinamento Windows: thread COM MTA non compatibile con OLE STA "
+                "(RPC_E_CHANGED_MODE)."
             )
         raise OSError(
             f"Inizializzazione OLE fallita (HRESULT 0x{code:08X})."
