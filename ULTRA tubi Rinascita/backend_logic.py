@@ -2726,10 +2726,9 @@ def archive_locked_rod_export(payload):
 def drag_locked_rod_export(payload, native_control=None):
     """Offer the actual generated ZZX as a native Windows filesystem file.
 
-    When the pywebview native WinForms control is available, prefer its
-    Control.DoDragDrop(FileDrop), which owns the OLE gesture and feedback.
-    The older Shell IShellItem path is only a fallback for other backends.
-    Never silently turn a failed native drag into a successful import.
+    Use only the resolved WinForms control's DoDragDrop(FileDrop).
+    A silent Shell fallback on a pywebview worker thread can hang and is not
+    the same gesture as Explorer; missing UI controls are explicit errors.
     """
     from zzx_drag_trace import trace
     trace("LOGIC.enter", nativeControl=native_control is not None,
@@ -2740,16 +2739,15 @@ def drag_locked_rod_export(payload, native_control=None):
         output = config.get("nested_zzx_output_dir")
         rod_id = (payload or {}).get("rodId")
         trace("LOGIC.paths", path=path, outputDir=output, rodId=rod_id)
-        if native_control is not None:
-            trace("LOGIC.backend", name="winforms_filedrop")
-            from zzx_winforms_drag import drag_zzx_via_winforms
-            outcome = drag_zzx_via_winforms(
-                path, output, rod_id, native_control,
+        if native_control is None:
+            raise RuntimeError(
+                "Controllo WinForms non disponibile: trascinamento ZZX non avviato."
             )
-        else:
-            trace("LOGIC.backend", name="shell_fallback")
-            from nested_zzx_files import drag_generated_zzx
-            outcome = drag_generated_zzx(path, output, rod_id)
+        trace("LOGIC.backend", name="winforms_filedrop")
+        from zzx_winforms_drag import drag_zzx_via_winforms
+        outcome = drag_zzx_via_winforms(
+            path, output, rod_id, native_control,
+        )
         trace("LOGIC.result", result=outcome)
         print(
             "[TubeNest FILE DRAG] "
