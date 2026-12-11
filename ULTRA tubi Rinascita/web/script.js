@@ -54,8 +54,7 @@ let dbCollapsedLocations = {};
 let dbCurrentOperation = null;
 let lockedRods = {};
 let lockedRodExportSettingsSignature = '';
-let pendingZzxFileDrag = null;
-const ZZX_FILE_DRAG_THRESHOLD_PX = 6;
+let lastZzxDragFailureReason = null;
 const lockedRodExportInProgress = new Set();
 
 function exportSettingsSignature(config) {
@@ -379,14 +378,11 @@ if (searchModal) searchModal.addEventListener('mousedown', (e) => { if (e.target
         renderUI();
     });
     mainContainer.addEventListener('dblclick', handleContainerDblClick);
-    // ULTRA-Lamiere starts the real file drag on held-mouse movement, not
-    // a delayed browser HTML5 dragstart. This keeps the left button held when
-    // Shell SHDoDragDrop starts. Ordinary rod-piece dragging is unchanged.
+    // The green ZZX button is a pure drag handle (normal click is a no-op).
+    // Start native OLE drag on pointerDOWN, while LButton is certainly held.
+    // Waiting for pointermove plus an async pywebview API call can begin after
+    // Chromium has lost capture or the button has been released.
     mainContainer.addEventListener('pointerdown', handleLockedZzxPointerDown, true);
-    document.addEventListener('pointermove', handleLockedZzxPointerMove, true);
-    document.addEventListener('pointerup', clearPendingLockedZzxDrag, true);
-    document.addEventListener('pointercancel', clearPendingLockedZzxDrag, true);
-    window.addEventListener('blur', clearPendingLockedZzxDrag);
     mainContainer.addEventListener('dragstart', handleSegmentDragStart);
     mainContainer.addEventListener('dragend', handleSegmentDragEnd);
     mainContainer.addEventListener('dragover', handleRodDragOver);
@@ -3447,50 +3443,25 @@ function restoreLockedRodExportLayout(tubeType, rodId) {
     renderUI();
 }
 
-function clearPendingLockedZzxDrag() {
-    pendingZzxFileDrag = null;
-}
-
 function handleLockedZzxPointerDown(event) {
+    // Shift+click remains a deliberate no-coedge ZZX re-export.
     if (event.button !== 0 || event.pointerType !== 'mouse' || event.shiftKey) {
-        clearPendingLockedZzxDrag();
         return;
     }
     const button = event.target.closest('.zzx-export-ready:not(:disabled)');
     if (!button) return;
     const rod = getLockedRod(button.dataset.tubeType, button.dataset.rodId);
     if (!rod || lockedRodExportStatus(rod) !== 'ready') return;
-    pendingZzxFileDrag = {
-        pointerId: event.pointerId,
-        x: event.screenX,
-        y: event.screenY,
+
+    // Prevent Chromium from claiming the gesture as an HTML drag or click.
+    // WinForms DoDragDrop will manage the real OS cursor and drop target.
+    event.preventDefault();
+    event.stopPropagation();
+    void requestLockedZzxNativeDrag({
         rodId: rod.rodId,
         tubeType: button.dataset.tubeType,
         path: rod.zzxExport.path,
-    };
-    // Avoid Chromium's text-selection and native HTML5 drag initialization;
-    // Windows Shell will provide the actual CF_HDROP file object instead.
-    event.preventDefault();
-}
-
-function handleLockedZzxPointerMove(event) {
-    const gesture = pendingZzxFileDrag;
-    if (!gesture || event.pointerId !== gesture.pointerId) return;
-    if (!(event.buttons & 1)) {
-        clearPendingLockedZzxDrag();
-        return;
-    }
-    if (Math.max(
-        Math.abs(event.screenX - gesture.x),
-        Math.abs(event.screenY - gesture.y),
-    ) < ZZX_FILE_DRAG_THRESHOLD_PX) return;
-
-    // Consume this gesture exactly once before the async webview bridge. Do
-    // not wait for browser dragstart or mouseup: Shell requires held LButton.
-    clearPendingLockedZzxDrag();
-    event.preventDefault();
-    event.stopPropagation();
-    void requestLockedZzxNativeDrag(gesture);
+    });
 }
 
 async function requestLockedZzxNativeDrag(gesture) {
@@ -3505,7 +3476,28 @@ async function requestLockedZzxNativeDrag(gesture) {
             path: gesture.path,
         });
         if (response?.status === 'cancelled') {
-            // Esc, released button or rejected target are ordinary cancels.
+            const reason = response.reason || 'cancelled';
+            console.info('[TubeNest ZZX drag] Cancelled:', response);
+            // Give the operator a useful diagnosis without showing
+            // repetitive popups for a normal click or pressing Escape.
+            if (reason === 'mouse_released_before_start' &&
+                lastZzxDragFailureReason !== reason) {
+                lastZzxDragFailureReason = reason;
+                alert('Il pulsante del mouse era già stato rilasciato prima che ' +
+                    'Windows iniziasse il trascinamento del ZZX.\n' +
+                    'Il file non è stato consegnato al programma di taglio.');
+            } else if (reason === 'drop_rejected_or_cancelled' &&
+                       lastZzxDragFailureReason !== reason) {
+                lastZzxDragFailureReason = reason;
+                alert('Windows ha terminato il trascinamento senza un FileDrop ' +
+                    'accettato (effect=0). Se hai rilasciato il file in TubePro/TubesT, ' +
+                    'verifica che entrambe le applicazioni abbiano lo stesso livello ' +
+                    'di privilegi (amministratore / utente normale).');
+            }
+            return;
+        }
+        if (response?.status === 'success') {
+            lastZzxDragFailureReason = null;
             return;
         }
         if (response?.status !== 'success') {
