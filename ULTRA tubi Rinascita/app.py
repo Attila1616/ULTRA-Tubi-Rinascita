@@ -683,32 +683,50 @@ class Api:
         except Exception as exc:
             return {"status": "error", "message": str(exc)}
 
+    def log_zzx_drag_event(self, payload):
+        """Record JavaScript drag events even before the native API is called."""
+        from zzx_drag_trace import trace_from_ui
+        return trace_from_ui(payload)
+
     def drag_locked_rod_export(self, payload):
         """Run real FileDrop on the owning WinForms UI STA.
 
         The Chromium bridge callback is a worker; WinForms DoDragDrop
         must run synchronously on the actual native form's UI thread.
         """
+        from zzx_drag_trace import trace, trace_path
+        trace("API.enter", rodId=(payload or {}).get("rodId"),
+              path=(payload or {}).get("path"))
         try:
             native_window = getattr(
                 getattr(self, "_native_drag_window", None), "native", None
             )
+            trace("API.form", nativePresent=native_window is not None,
+                  nativeType=type(native_window).__name__,
+                  invokeRequired=(getattr(native_window, "InvokeRequired", None)))
             if native_window is not None and native_window.InvokeRequired:
                 from System import Action
 
                 outcome = {}
 
                 def run_drag():
+                    trace("API.UIThread.enter")
                     try:
                         outcome["result"] = logic.drag_locked_rod_export(
                             payload or {}, native_control=native_window,
                         )
                     except Exception as error:
                         outcome["error"] = error
+                        trace("API.UIThread.error", error=repr(error))
+                    finally:
+                        trace("API.UIThread.exit")
 
                 # Invoke synchronously while the physical LButton is held.
                 # All IShellItem/IDataObject references live and die on UI STA.
+                trace("API.Invoke.before")
                 native_window.Invoke(Action(run_drag))
+                trace("API.Invoke.after", result=outcome.get("result"),
+                      error=repr(outcome.get("error")))
                 if "error" in outcome:
                     raise outcome["error"]
                 return outcome.get("result") or {
@@ -717,12 +735,17 @@ class Api:
                 }
 
             # Already on UI thread, or non-WinForms fallback.
-            return logic.drag_locked_rod_export(
+            trace("API.direct", nativePresent=native_window is not None)
+            result = logic.drag_locked_rod_export(
                 payload or {}, native_control=native_window,
             )
+            trace("API.direct.result", result=result)
+            return result
         except Exception as exc:
+            trace("API.exception", error=repr(exc))
             traceback.print_exc()
-            return {"status": "error", "message": str(exc)}
+            return {"status": "error", "message": str(exc),
+                    "logPath": trace_path()}
 
     def _shared_startup_index(self):
         root = os.path.normcase(
@@ -1108,5 +1131,8 @@ if __name__ == '__main__':
         height=800
     )
     api._native_drag_window = window
+    from zzx_drag_trace import trace, trace_path
+    trace("APP.started", logPath=trace_path(), guiBackend="pywebview")
+    print("[ZZX DRAG TRACE] Diagnostic file: " + trace_path(), flush=True)
     window.events.closed += api.shutdown
     webview.start(debug=False)
