@@ -688,23 +688,60 @@ class Api:
         from zzx_drag_trace import trace_from_ui
         return trace_from_ui(payload)
 
-    def drag_locked_rod_export(self, payload):
-        """Run real FileDrop on the owning WinForms UI STA.
+    def _resolve_native_zzx_drag_control(self):
+        """Resolve the actual WinForms BrowserForm, including old pywebview.
 
-        The Chromium bridge callback is a worker; WinForms DoDragDrop
-        must run synchronously on the actual native form's UI thread.
+        Window.native is populated only in newer pywebview releases. The
+        backend's BrowserView.instances[window.uid] works in older versions,
+        too. Never pass a pywebview Window or a missing control to OLE.
         """
+        from zzx_drag_trace import trace
+        window = getattr(self, "_native_drag_window", None)
+        control = getattr(window, "native", None)
+        trace("API.resolve.native", windowUid=getattr(window, "uid", None),
+              nativePresent=control is not None,
+              nativeType=type(control).__name__)
+        if control is not None and hasattr(control, "DoDragDrop"):
+            trace("API.resolve.selected", source="window.native")
+            return control
+
+        try:
+            from webview.platforms.winforms import BrowserView
+            instances = getattr(BrowserView, "instances", {})
+            uid = getattr(window, "uid", None)
+            control = instances.get(uid)
+            trace("API.resolve.registry", uid=uid,
+                  keys=list(instances.keys()),
+                  controlPresent=control is not None,
+                  controlType=type(control).__name__)
+            if control is not None and hasattr(control, "DoDragDrop"):
+                trace("API.resolve.selected", source="BrowserView.instances")
+                return control
+        except Exception as exc:
+            trace("API.resolve.registry_error", error=repr(exc))
+
+        trace("API.resolve.failed", reason="winforms_control_unavailable")
+        return None
+
+    def drag_locked_rod_export(self, payload):
+        """Run FileDrop on the actual WinForms UI STA (not Shell fallback)."""
         from zzx_drag_trace import trace, trace_path
         trace("API.enter", rodId=(payload or {}).get("rodId"),
               path=(payload or {}).get("path"))
         try:
-            native_window = getattr(
-                getattr(self, "_native_drag_window", None), "native", None
-            )
-            trace("API.form", nativePresent=native_window is not None,
+            native_window = self._resolve_native_zzx_drag_control()
+            if native_window is None:
+                message = (
+                    "WinForms nativo non trovato. Il trascinamento non è stato "
+                    "avviato. Consulta zzx_drag_debug.log (API.resolve.*)."
+                )
+                trace("API.no_native_control", message=message)
+                return {"status": "error", "message": message,
+                        "logPath": trace_path()}
+            trace("API.form", nativePresent=True,
                   nativeType=type(native_window).__name__,
                   invokeRequired=(getattr(native_window, "InvokeRequired", None)))
-            if native_window is not None and native_window.InvokeRequired:
+            if native_window.InvokeRequired:
                 from System import Action
 
                 outcome = {}
@@ -734,8 +771,8 @@ class Api:
                     "message": "Trascinamento Windows non completato.",
                 }
 
-            # Already on UI thread, or non-WinForms fallback.
-            trace("API.direct", nativePresent=native_window is not None)
+            # Already on the real WinForms UI thread.
+            trace("API.direct", nativePresent=True)
             result = logic.drag_locked_rod_export(
                 payload or {}, native_control=native_window,
             )
