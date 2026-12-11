@@ -79,19 +79,192 @@ def archive_generated_zzx(path, output_dir, rod_id):
     return str(destination)
 
 
-# Dragging an exported file must use *native* Shell/OLE data (CF_HDROP etc).
-# HTML5 drag text / URI data is not recognized as a Windows file by TubePro.
+# Windows native file-drag logic adapted from the working
+# ULTRA-Lamiere/dev lxd_drag.py (read-only reference).
+# Both apps expose the real Shell IDataObject with CF_HDROP.
+from contextlib import contextmanager
+from uuid import UUID
+
+
+class GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", ctypes.c_uint32), ("Data2", ctypes.c_uint16),
+        ("Data3", ctypes.c_uint16), ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+IID_IShellItem = GUID.from_buffer_copy(
+    UUID("43826d1e-e718-42ee-bc55-a1e261c37bfe").bytes_le
+)
+BHID_DataObject = GUID.from_buffer_copy(
+    UUID("b8c0bd9f-ed24-455c-83e6-d5390c4fe8c4").bytes_le
+)
+IID_IDataObject = GUID.from_buffer_copy(
+    UUID("0000010e-0000-0000-c000-000000000046").bytes_le
+)
+
+
+class FORMATETC(ctypes.Structure):
+    _fields_ = [
+        ("cfFormat", ctypes.c_uint16),
+        ("ptd", ctypes.c_void_p),
+        ("dwAspect", ctypes.c_uint32),
+        ("lindex", ctypes.c_int32),
+        ("tymed", ctypes.c_uint32),
+    ]
+
+
+CF_HDROP = 15
+DVASPECT_CONTENT = 1
+TYMED_HGLOBAL = 1
+DROPEFFECT_COPY = 1
+DRAGDROP_S_DROP = 0x00040100
+DRAGDROP_S_CANCEL = 0x00040101
+
+
 class _OleApartmentModeError(OSError):
-    """The pywebview callback thread is already in COM MTA mode."""
+    """The pywebview bridge thread was previously initialized as MTA."""
+
+
+def _check_hresult(hr, operation):
+    if hr < 0:
+        code = hr & 0xFFFFFFFF
+        if code == 0x80010106 and operation == "OleInitialize":
+            raise _OleApartmentModeError(
+                "Il thread pywebview è COM MTA (RPC_E_CHANGED_MODE)."
+            )
+        raise OSError(f"{operation}: HRESULT 0x{code:08X}")
+
+
+def _com_method(pointer, slot, result_type, *argument_types):
+    vtable = ctypes.cast(
+        pointer, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))
+    ).contents
+    return ctypes.WINFUNCTYPE(
+        result_type, ctypes.c_void_p, *argument_types
+    )(vtable[slot])
+
+
+def _com_release(pointer):
+    if pointer.value:
+        _com_method(pointer, 2, ctypes.c_uint32)(pointer)
+
+
+@contextmanager
+def shell_zzx_file_data(path):
+    """Create the same Explorer-compatible data object used by ULTRA-Lamiere.
+
+    IShellItem::BindToHandler(BHID_DataObject) is used instead of the former
+    SHCreateDataObject + ILCreateFromPathW construction. QueryGetData(CF_HDROP)
+    validates that TubePro/TubesT will be offered an actual filesystem file.
+    """
+    if os.name != "nt":
+        raise RuntimeError("Il trascinamento ZZX nativo richiede Windows.")
+    path = Path(path)
+    if not path.is_file() or path.suffix.casefold() != ".zzx":
+        raise FileNotFoundError(f"ZZX non disponibile: {path}")
+    shell = ctypes.WinDLL("shell32")
+    ole = ctypes.WinDLL("ole32")
+    initialize = ole.OleInitialize
+    initialize.argtypes = [ctypes.c_void_p]
+    initialize.restype = ctypes.c_int32
+    uninitialize = ole.OleUninitialize
+    uninitialize.argtypes = []
+    uninitialize.restype = None
+    _check_hresult(initialize(None), "OleInitialize")
+    item, data = ctypes.c_void_p(), ctypes.c_void_p()
+    try:
+        create = shell.SHCreateItemFromParsingName
+        create.argtypes = [
+            ctypes.c_wchar_p, ctypes.c_void_p,
+            ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p),
+        ]
+        create.restype = ctypes.c_int32
+        _check_hresult(
+            create(
+                str(path.absolute()), None,
+                ctypes.byref(IID_IShellItem), ctypes.byref(item),
+            ), "SHCreateItemFromParsingName",
+        )
+        if not item.value:
+            raise OSError("IShellItem non disponibile per lo ZZX.")
+        bind = _com_method(
+            item, 3, ctypes.c_int32, ctypes.c_void_p,
+            ctypes.POINTER(GUID), ctypes.POINTER(GUID),
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+        _check_hresult(
+            bind(
+                item, None, ctypes.byref(BHID_DataObject),
+                ctypes.byref(IID_IDataObject), ctypes.byref(data),
+            ), "IShellItem.BindToHandler",
+        )
+        if not data.value:
+            raise OSError("IDataObject non disponibile per lo ZZX.")
+        fmt = FORMATETC(
+            CF_HDROP, None, DVASPECT_CONTENT, -1, TYMED_HGLOBAL,
+        )
+        query = _com_method(
+            data, 5, ctypes.c_int32, ctypes.POINTER(FORMATETC),
+        )
+        _check_hresult(
+            query(data, ctypes.byref(fmt)),
+            "IDataObject.QueryGetData (CF_HDROP)",
+        )
+        yield shell, data
+    finally:
+        try:
+            _com_release(data)
+            _com_release(item)
+        finally:
+            uninitialize()
+
+
+def _drag_zzx_on_current_thread(path):
+    """Run the Shell drag synchronously while the left button is depressed."""
+    with shell_zzx_file_data(path) as (shell, data):
+        user = ctypes.WinDLL("user32")
+        user.GetAsyncKeyState.argtypes = [ctypes.c_int]
+        user.GetAsyncKeyState.restype = ctypes.c_int16
+        if not user.GetAsyncKeyState(1) & 0x8000:
+            # Browser/API scheduling can outlive a short mouse gesture.
+            # No popup: a released mouse just cancels the attempted drag.
+            return {
+                "status": "cancelled",
+                "dropped": False,
+                "reason": "left_mouse_released",
+                "path": str(path),
+            }
+        user.ReleaseCapture.argtypes = []
+        user.ReleaseCapture.restype = ctypes.c_int
+        user.ReleaseCapture()
+
+        drag = shell.SHDoDragDrop
+        drag.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
+        ]
+        drag.restype = ctypes.c_int32
+        effect = ctypes.c_uint32(0)
+        # Standard Shell IDropSource + DROPEFFECT_COPY: never move the ZZX.
+        hr = drag(None, data, None, DROPEFFECT_COPY, ctypes.byref(effect))
+        _check_hresult(hr, "SHDoDragDrop")
+        if hr == DRAGDROP_S_DROP and effect.value & DROPEFFECT_COPY:
+            return {"status": "success", "dropped": True, "path": str(path)}
+        return {
+            "status": "cancelled",
+            "dropped": False,
+            "reason": "drop_rejected" if hr == DRAGDROP_S_DROP else "cancelled",
+            "path": str(path),
+        }
 
 
 def drag_generated_zzx(path, output_dir, rod_id):
-    """Start an Explorer-compatible ZZX file drag.
+    """Drop the real exported file into the cutting program.
 
-    The webview API may run on an MTA COM thread. Normally drag executes
-    directly on the callback thread; if that thread cannot enter OLE STA,
-    retry the whole Shell operation on a fresh STA thread. Never transfer
-    COM pointers between threads.
+    The webview API's callback is not the Tk UI thread used by ULTRA-Lamiere.
+    If already COM MTA, create a fresh STA worker, with *all* COM pointers
+    created and consumed there (no cross-apartment pointer use).
     """
     file_path = checked_export_path(path, output_dir, rod_id)
     if not file_path.is_file():
@@ -99,127 +272,22 @@ def drag_generated_zzx(path, output_dir, rod_id):
     if os.name != "nt":
         raise OSError("Il trascinamento file nativo è disponibile solo su Windows.")
     try:
-        return _drag_generated_zzx_on_current_thread(file_path)
+        return _drag_zzx_on_current_thread(file_path)
     except _OleApartmentModeError:
-        outcome = {}
+        import threading
+        result = {}
 
-        def sta_worker():
+        def worker():
             try:
-                outcome["result"] = _drag_generated_zzx_on_current_thread(file_path)
+                result["value"] = _drag_zzx_on_current_thread(file_path)
             except Exception as exc:
-                outcome["error"] = exc
+                result["error"] = exc
 
-        worker = threading.Thread(
-            target=sta_worker, name="tubenest-zzx-ole-sta", daemon=True,
+        sta_thread = threading.Thread(
+            target=worker, name="tubenest-zzx-shell-sta", daemon=True,
         )
-        worker.start()
-        worker.join()
-        if "error" in outcome:
-            raise outcome["error"]
-        return outcome["result"]
-
-
-def _drag_generated_zzx_on_current_thread(file_path):
-    # Use Shell's own IDataObject and default IDropSource: other applications
-    # receive the same file transfer formats as from Windows Explorer.
-    # OLE file drag requires OleInitialize on the *calling thread*.
-    # pythoncom.CoInitialize alone is insufficient for OLE drag/drop.
-    class GUID(ctypes.Structure):
-        _fields_ = [
-            ("data1", ctypes.c_uint32),
-            ("data2", ctypes.c_uint16),
-            ("data3", ctypes.c_uint16),
-            ("data4", ctypes.c_ubyte * 8),
-        ]
-
-    iid = GUID(
-        0x0000010E, 0, 0, (ctypes.c_ubyte * 8)(
-            0xC0, 0, 0, 0, 0, 0, 0, 0x46
-        ),
-    )
-    shell = ctypes.windll.shell32
-    ole = ctypes.windll.ole32
-    shell.ILCreateFromPathW.argtypes = [ctypes.c_wchar_p]
-    shell.ILCreateFromPathW.restype = ctypes.c_void_p
-    shell.ILFindLastID.argtypes = [ctypes.c_void_p]
-    shell.ILFindLastID.restype = ctypes.c_void_p
-    shell.SHCreateDataObject.argtypes = [
-        ctypes.c_void_p, ctypes.c_uint,
-        ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p,
-        ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p),
-    ]
-    shell.SHCreateDataObject.restype = ctypes.c_long
-    shell.SHDoDragDrop.argtypes = [
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
-    ]
-    shell.SHDoDragDrop.restype = ctypes.c_long
-    ole.CoTaskMemFree.argtypes = [ctypes.c_void_p]
-    ole.CoTaskMemFree.restype = None
-    ole.OleInitialize.argtypes = [ctypes.c_void_p]
-    ole.OleInitialize.restype = ctypes.c_long
-    ole.OleUninitialize.argtypes = []
-    ole.OleUninitialize.restype = None
-
-    # Must be STA + OLE initialized, not just CoInitialize. This corrects
-    # 0x800401F0 (CO_E_NOTINITIALIZED) returned by SHDoDragDrop.
-    init_status = ole.OleInitialize(None)
-    if init_status < 0:
-        code = init_status & 0xFFFFFFFF
-        if code == 0x80010106:
-            raise _OleApartmentModeError(
-                "Trascinamento Windows: thread COM MTA non compatibile con OLE STA "
-                "(RPC_E_CHANGED_MODE)."
-            )
-        raise OSError(
-            f"Inizializzazione OLE fallita (HRESULT 0x{code:08X})."
-        )
-    parent_id = child_id = None
-    data = ctypes.c_void_p()
-    try:
-        parent_id = shell.ILCreateFromPathW(str(file_path.parent))
-        child_id = shell.ILCreateFromPathW(str(file_path))
-        if not parent_id or not child_id:
-            raise OSError("Windows Shell non riesce a identificare il file ZZX.")
-        relative_id = shell.ILFindLastID(child_id)
-        if not relative_id:
-            raise OSError("Windows Shell non ha trovato l'elemento da trascinare.")
-        items = (ctypes.c_void_p * 1)(relative_id)
-        hr = shell.SHCreateDataObject(
-            parent_id, 1, items, None, ctypes.byref(iid),
-            ctypes.byref(data),
-        )
-        if hr < 0 or not data.value:
-            raise OSError(
-                f"Impossibile creare il file drag Windows (HRESULT 0x{hr & 0xFFFFFFFF:08X})."
-            )
-        effect = ctypes.c_ulong(0)
-        # DROPEFFECT_COPY only: the drop must never move/delete our ZZX.
-        status = shell.SHDoDragDrop(
-            None, data, None, 1, ctypes.byref(effect),
-        )
-        if status < 0:
-            raise OSError(
-                f"Trascinamento Windows non riuscito (HRESULT 0x{status & 0xFFFFFFFF:08X})."
-            )
-        # DRAGDROP_S_CANCEL is a normal cancellation (Escape / mouse release
-        # without a target), not an error and not a successful import.
-        if (status & 0xFFFFFFFF) == 0x00040101:
-            return {"status": "cancelled", "dropped": False, "path": str(file_path)}
-        return {
-            "status": "success",
-            "dropped": bool(effect.value & 1),
-            "path": str(file_path),
-        }
-    finally:
-        if data.value:
-            # Release the IDataObject COM reference directly via IUnknown vtable.
-            ptr = ctypes.cast(data, ctypes.POINTER(ctypes.c_void_p))
-            vtable = ctypes.cast(ptr[0], ctypes.POINTER(ctypes.c_void_p))
-            release = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtable[2])
-            release(data)
-        if child_id:
-            ole.CoTaskMemFree(child_id)
-        if parent_id:
-            ole.CoTaskMemFree(parent_id)
-        ole.OleUninitialize()
+        sta_thread.start()
+        sta_thread.join()
+        if "error" in result:
+            raise result["error"]
+        return result["value"]
