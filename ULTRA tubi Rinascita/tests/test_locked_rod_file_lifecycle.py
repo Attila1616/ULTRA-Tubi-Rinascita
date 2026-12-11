@@ -5,8 +5,7 @@ import threading
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import MagicMock, patch
-from types import SimpleNamespace
+from unittest.mock import patch
 import nested_zzx_files as native
 
 from nested_zzx_files import (
@@ -123,57 +122,47 @@ class GeneratedFileLifecycleTests(TestCase):
                 self.root, self.rod_id,
             )
 
-    def test_native_drag_initializes_and_balances_ole_on_same_thread(self):
+    def test_native_shell_object_exposes_cfhdrop_on_windows(self):
+        # The same IShellItem/BindToHandler mechanism used by ULTRA-Lamiere.
+        # This checks that the actual Shell IDataObject provides file drops.
         if os.name != "nt":
-            self.skipTest("Native Windows OLE test")
-        shell = SimpleNamespace(
-            ILCreateFromPathW=MagicMock(return_value=0),
-            ILFindLastID=MagicMock(),
-            SHCreateDataObject=MagicMock(),
-            SHDoDragDrop=MagicMock(),
-        )
-        ole = SimpleNamespace(
-            OleInitialize=MagicMock(return_value=0),
-            OleUninitialize=MagicMock(),
-            CoTaskMemFree=MagicMock(),
-        )
-        with (
-            patch.object(ctypes.windll, "shell32", shell),
-            patch.object(ctypes.windll, "ole32", ole),
-        ):
-            with self.assertRaisesRegex(OSError, "identificare il file ZZX"):
-                native._drag_generated_zzx_on_current_thread(self.path)
-        ole.OleInitialize.assert_called_once_with(None)
-        ole.OleUninitialize.assert_called_once()
-        shell.ILCreateFromPathW.assert_called()
+            self.skipTest("Native Windows Shell COM required")
+        with native.shell_zzx_file_data(self.path) as (shell, data):
+            self.assertTrue(data.value)
+            self.assertIsNotNone(shell)
 
-    def test_ole_initialization_failure_stops_before_creating_data_object(self):
+    def test_drag_does_not_start_if_left_button_was_released(self):
         if os.name != "nt":
-            self.skipTest("Native Windows OLE test")
-        shell = SimpleNamespace(
-            ILCreateFromPathW=MagicMock(),
-            ILFindLastID=MagicMock(),
-            SHCreateDataObject=MagicMock(),
-            SHDoDragDrop=MagicMock(),
-        )
-        ole = SimpleNamespace(
-            OleInitialize=MagicMock(return_value=-2147221008),
-            OleUninitialize=MagicMock(),
-            CoTaskMemFree=MagicMock(),
-        )
-        with (
-            patch.object(ctypes.windll, "shell32", shell),
-            patch.object(ctypes.windll, "ole32", ole),
-        ):
-            with self.assertRaisesRegex(OSError, "0x800401F0"):
-                native._drag_generated_zzx_on_current_thread(self.path)
-        ole.OleUninitialize.assert_not_called()
-        shell.SHCreateDataObject.assert_not_called()
-        shell.SHDoDragDrop.assert_not_called()
+            self.skipTest("Native Windows Shell COM required")
+        # CI does not hold a mouse button; no drag should start or hang.
+        with patch.object(native, "shell_zzx_file_data") as data_context:
+            from contextlib import contextmanager
+            @contextmanager
+            def fake_shell_context(_path):
+                yield object(), object()
+            data_context.side_effect = fake_shell_context
+            # This function uses WinDLL('user32') so mock the native user
+            # functions without actually starting a mouse drag on CI.
+            class DummyFunction:
+                def __init__(self, value=0):
+                    self.value = value
+                def __call__(self, *_a):
+                    return self.value
+            class DummyUser:
+                GetAsyncKeyState = DummyFunction(0)
+                ReleaseCapture = DummyFunction(1)
+            real_win_dll = native.ctypes.WinDLL
+            with patch.object(
+                native.ctypes, "WinDLL",
+                side_effect=lambda name: DummyUser() if name == "user32" else real_win_dll(name),
+            ):
+                result = native._drag_zzx_on_current_thread(self.path)
+        self.assertEqual(result["status"], "cancelled")
+        self.assertEqual(result["reason"], "left_mouse_released")
 
-    def test_falls_back_to_fresh_sta_when_bridge_thread_is_mta(self):
+    def test_falls_back_to_sta_when_webview_bridge_is_mta(self):
         if os.name != "nt":
-            self.skipTest("Native Windows OLE test")
+            self.skipTest("Native Windows OLE required")
         threads = []
 
         def fake_drag(_path):
@@ -182,12 +171,12 @@ class GeneratedFileLifecycleTests(TestCase):
                 raise native._OleApartmentModeError("RPC_E_CHANGED_MODE")
             return {"status": "success", "dropped": True, "path": str(_path)}
 
-        with patch.object(native, "_drag_generated_zzx_on_current_thread", side_effect=fake_drag):
+        with patch.object(native, "_drag_zzx_on_current_thread", side_effect=fake_drag):
             result = native.drag_generated_zzx(self.path, self.root, self.rod_id)
         self.assertEqual(result["status"], "success")
         self.assertEqual(len(threads), 2)
         self.assertNotEqual(threads[0], threads[1])
-        self.assertEqual(threads[1], "tubenest-zzx-ole-sta")
+        self.assertEqual(threads[1], "tubenest-zzx-shell-sta")
 
     def test_webview_binding_has_export_persistence_and_native_drop(self):
         app_root = Path(__file__).resolve().parents[1]
@@ -198,7 +187,9 @@ class GeneratedFileLifecycleTests(TestCase):
             "existingExportPath:",
             "archive_locked_rod_export({",
             "drag_locked_rod_export({",
-            "handleLockedZzxNativeDragStart",
+            "handleLockedZzxPointerDown",
+            "handleLockedZzxPointerMove",
+            "requestLockedZzxNativeDrag",
             "data-action=\"restore-locked-rod-export-layout\"",
             "zzxExport: rod.zzxExport",
         ):
@@ -206,6 +197,8 @@ class GeneratedFileLifecycleTests(TestCase):
         self.assertIn("zzx-export-ready", js)
         self.assertIn("zzx-export-${exportState}", js)
         self.assertIn("exportState === 'stale'", js)
+        self.assertIn('draggable="false"', js)
+        self.assertNotIn("handleLockedZzxNativeDragStart", js)
 
 
 if __name__ == "__main__":
