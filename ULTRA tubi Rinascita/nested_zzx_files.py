@@ -89,8 +89,8 @@ def drag_generated_zzx(path, output_dir, rod_id):
 
     # Use Shell's own IDataObject and default IDropSource: other applications
     # receive the same file transfer formats as from Windows Explorer.
-    import pythoncom
-
+    # OLE file drag requires OleInitialize on the *calling thread*.
+    # pythoncom.CoInitialize alone is insufficient for OLE drag/drop.
     class GUID(ctypes.Structure):
         _fields_ = [
             ("data1", ctypes.c_uint32),
@@ -123,8 +123,24 @@ def drag_generated_zzx(path, output_dir, rod_id):
     shell.SHDoDragDrop.restype = ctypes.c_long
     ole.CoTaskMemFree.argtypes = [ctypes.c_void_p]
     ole.CoTaskMemFree.restype = None
+    ole.OleInitialize.argtypes = [ctypes.c_void_p]
+    ole.OleInitialize.restype = ctypes.c_long
+    ole.OleUninitialize.argtypes = []
+    ole.OleUninitialize.restype = None
 
-    pythoncom.CoInitialize()
+    # Must be STA + OLE initialized, not just CoInitialize. This corrects
+    # 0x800401F0 (CO_E_NOTINITIALIZED) returned by SHDoDragDrop.
+    init_status = ole.OleInitialize(None)
+    if init_status < 0:
+        code = init_status & 0xFFFFFFFF
+        if code == 0x80010106:
+            raise OSError(
+                "Impossibile inizializzare il drag OLE: il thread usa COM MTA "
+                "(RPC_E_CHANGED_MODE). È necessario eseguire il drag su un thread STA."
+            )
+        raise OSError(
+            f"Inizializzazione OLE fallita (HRESULT 0x{code:08X})."
+        )
     parent_id = child_id = None
     data = ctypes.c_void_p()
     try:
@@ -153,6 +169,10 @@ def drag_generated_zzx(path, output_dir, rod_id):
             raise OSError(
                 f"Trascinamento Windows non riuscito (HRESULT 0x{status & 0xFFFFFFFF:08X})."
             )
+        # DRAGDROP_S_CANCEL is a normal cancellation (Escape / mouse release
+        # without a target), not an error and not a successful import.
+        if (status & 0xFFFFFFFF) == 0x00040101:
+            return {"status": "cancelled", "dropped": False, "path": str(file_path)}
         return {
             "status": "success",
             "dropped": bool(effect.value & 1),
@@ -169,4 +189,4 @@ def drag_generated_zzx(path, output_dir, rod_id):
             ole.CoTaskMemFree(child_id)
         if parent_id:
             ole.CoTaskMemFree(parent_id)
-        pythoncom.CoUninitialize()
+        ole.OleUninitialize()
