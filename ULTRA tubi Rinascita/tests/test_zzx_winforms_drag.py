@@ -83,6 +83,21 @@ class FileDropTests(TestCase):
             "System.Windows.Forms": forms,
         }
 
+    def test_actual_windows_forms_filedrop_contains_real_file_path(self):
+        if os.name != "nt":
+            self.skipTest("Windows Forms is only available on Windows")
+        import clr
+        clr.AddReference("System.Windows.Forms")
+        from System import Array, String
+        from System.Windows.Forms import DataObject, DataFormats
+        real_data = DataObject()
+        real_data.SetData(
+            DataFormats.FileDrop, True, Array[String]([str(self.path)])
+        )
+        self.assertTrue(real_data.GetDataPresent(DataFormats.FileDrop))
+        received = real_data.GetData(DataFormats.FileDrop)
+        self.assertEqual(list(received), [str(self.path)])
+
     def test_native_filedrop_offers_actual_zzx_path_and_only_copy_effect(self):
         form = FakeControl(effect=1)
         with (
