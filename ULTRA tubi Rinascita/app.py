@@ -684,9 +684,42 @@ class Api:
             return {"status": "error", "message": str(exc)}
 
     def drag_locked_rod_export(self, payload):
+        """Start native Shell drag on the WinForms UI STA, not a JS worker.
+
+        ULTRA-Lamiere uses its Tk UI thread for the entire drag gesture. On
+        Windows pywebview the JS bridge is a worker thread; drag must be
+        marshalled back onto the form's UI STA so ReleaseCapture and the
+        OLE drag loop execute on the correct window/input thread.
+        """
         try:
+            native_window = getattr(
+                getattr(self, "_native_drag_window", None), "native", None
+            )
+            if native_window is not None and native_window.InvokeRequired:
+                from System import Action
+
+                outcome = {}
+
+                def run_drag():
+                    try:
+                        outcome["result"] = logic.drag_locked_rod_export(payload or {})
+                    except Exception as error:
+                        outcome["error"] = error
+
+                # Invoke synchronously while the physical LButton is held.
+                # All IShellItem/IDataObject references live and die on UI STA.
+                native_window.Invoke(Action(run_drag))
+                if "error" in outcome:
+                    raise outcome["error"]
+                return outcome.get("result") or {
+                    "status": "error",
+                    "message": "Trascinamento Windows non completato.",
+                }
+
+            # Non-WinForms fallback, or a call already on the UI thread.
             return logic.drag_locked_rod_export(payload or {})
         except Exception as exc:
+            traceback.print_exc()
             return {"status": "error", "message": str(exc)}
 
     def _shared_startup_index(self):
@@ -1072,5 +1105,6 @@ if __name__ == '__main__':
         width=1200,
         height=800
     )
+    api._native_drag_window = window
     window.events.closed += api.shutdown
     webview.start(debug=False)
