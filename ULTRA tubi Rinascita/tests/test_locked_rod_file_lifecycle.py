@@ -203,7 +203,7 @@ class GeneratedFileLifecycleTests(TestCase):
             result = api.drag_locked_rod_export(payload)
         self.assertEqual(invoke_calls, ["UI"])
         self.assertEqual(result, expected)
-        actual.assert_called_once_with(payload)
+        actual.assert_called_once_with(payload, native_control=api._native_drag_window.native)
 
     def test_webview_binding_has_export_persistence_and_native_drop(self):
         app_root = Path(__file__).resolve().parents[1]
@@ -215,8 +215,7 @@ class GeneratedFileLifecycleTests(TestCase):
             "archive_locked_rod_export({",
             "drag_locked_rod_export({",
             "handleLockedZzxPointerDown",
-            "handleLockedZzxPointerMove",
-            "requestLockedZzxNativeDrag",
+             "requestLockedZzxNativeDrag",
             "data-action=\"restore-locked-rod-export-layout\"",
             "zzxExport: rod.zzxExport",
         ):
@@ -226,6 +225,9 @@ class GeneratedFileLifecycleTests(TestCase):
         self.assertIn("exportState === 'stale'", js)
         self.assertIn('draggable="false"', js)
         self.assertNotIn("handleLockedZzxNativeDragStart", js)
+        self.assertNotIn("handleLockedZzxPointerMove", js)
+        self.assertIn("event.preventDefault();", js)
+        self.assertIn("pointerdown', handleLockedZzxPointerDown", js)
         api_source = (app_root / "app.py").read_text(encoding="utf-8")
         self.assertIn("native_window.Invoke(Action(run_drag))", api_source)
         self.assertIn("api._native_drag_window = window", api_source)
