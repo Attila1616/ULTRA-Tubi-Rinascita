@@ -55,6 +55,27 @@ let dbCurrentOperation = null;
 let lockedRods = {};
 let lockedRodExportSettingsSignature = '';
 let lastZzxDragFailureReason = null;
+
+// Diagnostic build: persist webview-side events even if the native drag API
+// never starts. This deliberately does not await logging before starting a
+// drag, so it cannot consume the mouse gesture.
+function traceZzxDrag(eventName, data = {}) {
+    const payload = { event: eventName, ...data };
+    console.log('[ZZX DRAG TRACE]', payload);
+    try {
+        const send = window.pywebview?.api?.log_zzx_drag_event;
+        if (typeof send === 'function') {
+            Promise.resolve(send(payload)).catch(error => {
+                console.error('[ZZX DRAG TRACE] Failed to save JS event', error);
+            });
+        } else {
+            console.warn('[ZZX DRAG TRACE] Python trace API not yet available');
+        }
+    } catch (error) {
+        console.error('[ZZX DRAG TRACE] Exception while tracing', error);
+    }
+}
+
 const lockedRodExportInProgress = new Set();
 
 function exportSettingsSignature(config) {
@@ -383,6 +404,21 @@ if (searchModal) searchModal.addEventListener('mousedown', (e) => { if (e.target
     // Waiting for pointermove plus an async pywebview API call can begin after
     // Chromium has lost capture or the button has been released.
     mainContainer.addEventListener('pointerdown', handleLockedZzxPointerDown, true);
+    // Capture on document as well: proves whether a click reaches the page
+    // but misses the green-button handler / dynamic container.
+    document.addEventListener('pointerdown', event => {
+        const candidate = event.target?.closest?.('.zzx-export-button');
+        if (candidate) {
+            traceZzxDrag('document_pointerdown', {
+                button: event.button, pointerType: event.pointerType,
+                shiftKey: event.shiftKey, targetClass: candidate.className,
+                rodId: candidate.dataset.rodId
+            });
+        }
+    }, true);
+    traceZzxDrag('listeners_registered', {
+        apiAvailable: typeof window.pywebview?.api?.drag_locked_rod_export === 'function'
+    });
     mainContainer.addEventListener('dragstart', handleSegmentDragStart);
     mainContainer.addEventListener('dragend', handleSegmentDragEnd);
     mainContainer.addEventListener('dragover', handleRodDragOver);
@@ -3444,19 +3480,45 @@ function restoreLockedRodExportLayout(tubeType, rodId) {
 }
 
 function handleLockedZzxPointerDown(event) {
+    const target = event.target?.closest?.('.zzx-export-button');
+    if (!target) return;
+    traceZzxDrag('button_pointerdown', {
+        rodId: target.dataset.rodId, targetClass: target.className,
+        button: event.button, pointerType: event.pointerType,
+        shiftKey: event.shiftKey
+    });
     // Shift+click remains a deliberate no-coedge ZZX re-export.
     if (event.button !== 0 || event.pointerType !== 'mouse' || event.shiftKey) {
+        traceZzxDrag('pointerdown_ignored', {
+            rodId: target.dataset.rodId, reason: 'button_pointer_or_shift'
+        });
         return;
     }
     const button = event.target.closest('.zzx-export-ready:not(:disabled)');
-    if (!button) return;
+    if (!button) {
+        traceZzxDrag('pointerdown_ignored', {
+            rodId: target.dataset.rodId, reason: 'not_ready_or_disabled'
+        });
+        return;
+    }
     const rod = getLockedRod(button.dataset.tubeType, button.dataset.rodId);
-    if (!rod || lockedRodExportStatus(rod) !== 'ready') return;
+    const exportStatus = lockedRodExportStatus(rod);
+    if (!rod || exportStatus !== 'ready') {
+        traceZzxDrag('pointerdown_ignored', {
+            rodId: button.dataset.rodId, reason: 'no_rod_or_export_stale',
+            exportStatus
+        });
+        return;
+    }
 
     // Prevent Chromium from claiming the gesture as an HTML drag or click.
     // WinForms DoDragDrop will manage the real OS cursor and drop target.
     event.preventDefault();
     event.stopPropagation();
+    traceZzxDrag('native_request_scheduled', {
+        rodId: rod.rodId, exportStatus, path: rod.zzxExport.path,
+        apiAvailable: typeof window.pywebview?.api?.drag_locked_rod_export === 'function'
+    });
     void requestLockedZzxNativeDrag({
         rodId: rod.rodId,
         tubeType: button.dataset.tubeType,
@@ -3465,15 +3527,30 @@ function handleLockedZzxPointerDown(event) {
 }
 
 async function requestLockedZzxNativeDrag(gesture) {
+    traceZzxDrag('request_enter', {
+        rodId: gesture.rodId, path: gesture.path
+    });
     const rod = getLockedRod(gesture.tubeType, gesture.rodId);
     if (
         !rod || lockedRodExportStatus(rod) !== 'ready' ||
         rod.zzxExport?.path !== gesture.path
-    ) return;
+    ) {
+        traceZzxDrag('request_aborted', {
+            rodId: gesture.rodId, reason: 'rod_missing_stale_or_path_changed',
+            exportStatus: lockedRodExportStatus(rod)
+        });
+        return;
+    }
     try {
+        traceZzxDrag('bridge_call_before', {rodId: gesture.rodId});
         const response = await window.pywebview.api.drag_locked_rod_export({
             rodId: gesture.rodId,
             path: gesture.path,
+        });
+        traceZzxDrag('bridge_call_after', {
+            rodId: gesture.rodId, responseStatus: response?.status,
+            reason: response?.reason, backend: response?.backend,
+            effect: response?.effect, error: response?.message
         });
         if (response?.status === 'cancelled') {
             const reason = response.reason || 'cancelled';
@@ -3507,6 +3584,9 @@ async function requestLockedZzxNativeDrag(gesture) {
             );
         }
     } catch (error) {
+        traceZzxDrag('bridge_exception', {
+            rodId: gesture.rodId, error: String(error)
+        });
         console.error('Native ZZX file drag failed:', error);
         alert(
             'Trascinamento file non disponibile in questa sessione. ' +
