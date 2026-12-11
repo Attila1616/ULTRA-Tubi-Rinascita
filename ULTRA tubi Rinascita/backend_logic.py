@@ -2723,20 +2723,36 @@ def archive_locked_rod_export(payload):
         return {"status": "error", "message": str(exc)}
 
 
-def drag_locked_rod_export(payload):
-    """Start an actual Windows Shell file drag while the mouse is held.
+def drag_locked_rod_export(payload, native_control=None):
+    """Offer the actual generated ZZX as a native Windows filesystem file.
 
-    Invoked by a canceled webview dragstart, not an ordinary button click.
-    Shell passes an IDataObject to the target (TubePro/TubesT).
+    When the pywebview native WinForms control is available, prefer its
+    Control.DoDragDrop(FileDrop), which owns the OLE gesture and feedback.
+    The older Shell IShellItem path is only a fallback for other backends.
+    Never silently turn a failed native drag into a successful import.
     """
     try:
-        from nested_zzx_files import drag_generated_zzx
         config = load_config(silent=True) or {}
-        return drag_generated_zzx(
-            (payload or {}).get("path"),
-            config.get("nested_zzx_output_dir"),
-            (payload or {}).get("rodId"),
+        path = (payload or {}).get("path")
+        output = config.get("nested_zzx_output_dir")
+        rod_id = (payload or {}).get("rodId")
+        if native_control is not None:
+            from zzx_winforms_drag import drag_zzx_via_winforms
+            outcome = drag_zzx_via_winforms(
+                path, output, rod_id, native_control,
+            )
+        else:
+            from nested_zzx_files import drag_generated_zzx
+            outcome = drag_generated_zzx(path, output, rod_id)
+        print(
+            "[TubeNest FILE DRAG] "
+            f"status={outcome.get('status')}, "
+            f"reason={outcome.get('reason')}, "
+            f"backend={outcome.get('backend')}, "
+            f"effect={outcome.get('effect')}",
+            flush=True,
         )
+        return outcome
     except Exception as exc:
         print("[TubeNest FILE DRAG] " + str(exc), flush=True)
         return {"status": "error", "message": str(exc)}
