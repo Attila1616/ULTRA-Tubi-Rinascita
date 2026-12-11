@@ -684,12 +684,10 @@ class Api:
             return {"status": "error", "message": str(exc)}
 
     def drag_locked_rod_export(self, payload):
-        """Start native Shell drag on the WinForms UI STA, not a JS worker.
+        """Run real FileDrop on the owning WinForms UI STA.
 
-        ULTRA-Lamiere uses its Tk UI thread for the entire drag gesture. On
-        Windows pywebview the JS bridge is a worker thread; drag must be
-        marshalled back onto the form's UI STA so ReleaseCapture and the
-        OLE drag loop execute on the correct window/input thread.
+        The Chromium bridge callback is a worker; WinForms DoDragDrop
+        must run synchronously on the actual native form's UI thread.
         """
         try:
             native_window = getattr(
@@ -702,7 +700,9 @@ class Api:
 
                 def run_drag():
                     try:
-                        outcome["result"] = logic.drag_locked_rod_export(payload or {})
+                        outcome["result"] = logic.drag_locked_rod_export(
+                            payload or {}, native_control=native_window,
+                        )
                     except Exception as error:
                         outcome["error"] = error
 
@@ -716,8 +716,10 @@ class Api:
                     "message": "Trascinamento Windows non completato.",
                 }
 
-            # Non-WinForms fallback, or a call already on the UI thread.
-            return logic.drag_locked_rod_export(payload or {})
+            # Already on UI thread, or non-WinForms fallback.
+            return logic.drag_locked_rod_export(
+                payload or {}, native_control=native_window,
+            )
         except Exception as exc:
             traceback.print_exc()
             return {"status": "error", "message": str(exc)}
