@@ -2731,19 +2731,26 @@ def drag_locked_rod_export(payload, native_control=None):
     The older Shell IShellItem path is only a fallback for other backends.
     Never silently turn a failed native drag into a successful import.
     """
+    from zzx_drag_trace import trace
+    trace("LOGIC.enter", nativeControl=native_control is not None,
+          rodId=(payload or {}).get("rodId"))
     try:
         config = load_config(silent=True) or {}
         path = (payload or {}).get("path")
         output = config.get("nested_zzx_output_dir")
         rod_id = (payload or {}).get("rodId")
+        trace("LOGIC.paths", path=path, outputDir=output, rodId=rod_id)
         if native_control is not None:
+            trace("LOGIC.backend", name="winforms_filedrop")
             from zzx_winforms_drag import drag_zzx_via_winforms
             outcome = drag_zzx_via_winforms(
                 path, output, rod_id, native_control,
             )
         else:
+            trace("LOGIC.backend", name="shell_fallback")
             from nested_zzx_files import drag_generated_zzx
             outcome = drag_generated_zzx(path, output, rod_id)
+        trace("LOGIC.result", result=outcome)
         print(
             "[TubeNest FILE DRAG] "
             f"status={outcome.get('status')}, "
@@ -2754,6 +2761,7 @@ def drag_locked_rod_export(payload, native_control=None):
         )
         return outcome
     except Exception as exc:
+        trace("LOGIC.error", error=repr(exc))
         print("[TubeNest FILE DRAG] " + str(exc), flush=True)
         return {"status": "error", "message": str(exc)}
 
