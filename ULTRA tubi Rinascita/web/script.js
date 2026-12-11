@@ -54,6 +54,8 @@ let dbCollapsedLocations = {};
 let dbCurrentOperation = null;
 let lockedRods = {};
 let lockedRodExportSettingsSignature = '';
+let pendingZzxFileDrag = null;
+const ZZX_FILE_DRAG_THRESHOLD_PX = 6;
 const lockedRodExportInProgress = new Set();
 
 function exportSettingsSignature(config) {
@@ -377,8 +379,14 @@ if (searchModal) searchModal.addEventListener('mousedown', (e) => { if (e.target
         renderUI();
     });
     mainContainer.addEventListener('dblclick', handleContainerDblClick);
-    // Capture file drag before ordinary in-app rod-piece dragging.
-    mainContainer.addEventListener('dragstart', handleLockedZzxNativeDragStart, true);
+    // ULTRA-Lamiere starts the real file drag on held-mouse movement, not
+    // a delayed browser HTML5 dragstart. This keeps the left button held when
+    // Shell SHDoDragDrop starts. Ordinary rod-piece dragging is unchanged.
+    mainContainer.addEventListener('pointerdown', handleLockedZzxPointerDown, true);
+    document.addEventListener('pointermove', handleLockedZzxPointerMove, true);
+    document.addEventListener('pointerup', clearPendingLockedZzxDrag, true);
+    document.addEventListener('pointercancel', clearPendingLockedZzxDrag, true);
+    window.addEventListener('blur', clearPendingLockedZzxDrag);
     mainContainer.addEventListener('dragstart', handleSegmentDragStart);
     mainContainer.addEventListener('dragend', handleSegmentDragEnd);
     mainContainer.addEventListener('dragover', handleRodDragOver);
@@ -3185,7 +3193,7 @@ function renderSingleRodHTML({ tubeType, rodId, label, kind, segments, isLocked,
                 : outdated
                     ? 'ZZX non aggiornato: clicca per rigenerare e SOVRASCRIVERE il precedente. Shift+clic senza co-edge.'
                     : 'Crea ZZX annidato. Shift+clic: ignora co-edge.';
-            html += `<button class="action-button zzx-export-button zzx-export-${exportState}" data-action="export-locked-rod-zzx" data-rod-id="${escapeAttr(rodId)}" data-tube-type="${escapeAttr(tubeType)}" draggable="${ready && !isDone && !busy ? 'true' : 'false'}" title="${escapeAttr(title)}"${busy || isDone ? ' disabled' : ''}>ZZX</button>`;
+            html += `<button class="action-button zzx-export-button zzx-export-${exportState}" data-action="export-locked-rod-zzx" data-rod-id="${escapeAttr(rodId)}" data-tube-type="${escapeAttr(tubeType)}" draggable="false" title="${escapeAttr(title)}"${busy || isDone ? ' disabled' : ''}>ZZX</button>`;
             if (outdated) {
                 html += `<button class="action-button icon-button locked-rod-export-reset" data-action="restore-locked-rod-export-layout" data-rod-id="${escapeAttr(rodId)}" data-tube-type="${escapeAttr(tubeType)}" title="Ripristina disposizione esportata, se i pezzi sono gli stessi">&#8634;</button>`;
             }
@@ -3439,23 +3447,65 @@ function restoreLockedRodExportLayout(tubeType, rodId) {
     renderUI();
 }
 
-async function handleLockedZzxNativeDragStart(event) {
-    const button = event.target.closest('.zzx-export-ready[draggable="true"]');
+function clearPendingLockedZzxDrag() {
+    pendingZzxFileDrag = null;
+}
+
+function handleLockedZzxPointerDown(event) {
+    if (event.button !== 0 || event.pointerType !== 'mouse' || event.shiftKey) {
+        clearPendingLockedZzxDrag();
+        return;
+    }
+    const button = event.target.closest('.zzx-export-ready:not(:disabled)');
     if (!button) return;
-    // The browser's text/URI drag cannot hand a filesystem item to TubePro.
-    // Cancel it and let Windows Shell start its native file transfer instead.
-    event.preventDefault();
-    event.stopPropagation();
     const rod = getLockedRod(button.dataset.tubeType, button.dataset.rodId);
     if (!rod || lockedRodExportStatus(rod) !== 'ready') return;
+    pendingZzxFileDrag = {
+        pointerId: event.pointerId,
+        x: event.screenX,
+        y: event.screenY,
+        rodId: rod.rodId,
+        tubeType: button.dataset.tubeType,
+        path: rod.zzxExport.path,
+    };
+    // Avoid Chromium's text-selection and native HTML5 drag initialization;
+    // Windows Shell will provide the actual CF_HDROP file object instead.
+    event.preventDefault();
+}
+
+function handleLockedZzxPointerMove(event) {
+    const gesture = pendingZzxFileDrag;
+    if (!gesture || event.pointerId !== gesture.pointerId) return;
+    if (!(event.buttons & 1)) {
+        clearPendingLockedZzxDrag();
+        return;
+    }
+    if (Math.max(
+        Math.abs(event.screenX - gesture.x),
+        Math.abs(event.screenY - gesture.y),
+    ) < ZZX_FILE_DRAG_THRESHOLD_PX) return;
+
+    // Consume this gesture exactly once before the async webview bridge. Do
+    // not wait for browser dragstart or mouseup: Shell requires held LButton.
+    clearPendingLockedZzxDrag();
+    event.preventDefault();
+    event.stopPropagation();
+    void requestLockedZzxNativeDrag(gesture);
+}
+
+async function requestLockedZzxNativeDrag(gesture) {
+    const rod = getLockedRod(gesture.tubeType, gesture.rodId);
+    if (
+        !rod || lockedRodExportStatus(rod) !== 'ready' ||
+        rod.zzxExport?.path !== gesture.path
+    ) return;
     try {
         const response = await window.pywebview.api.drag_locked_rod_export({
-            rodId: rod.rodId,
-            path: rod.zzxExport.path,
+            rodId: gesture.rodId,
+            path: gesture.path,
         });
         if (response?.status === 'cancelled') {
-            // Esc or releasing the mouse outside a compatible target is
-            // an ordinary cancelled drag, not a file/export failure.
+            // Esc, released button or rejected target are ordinary cancels.
             return;
         }
         if (response?.status !== 'success') {
